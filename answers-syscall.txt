@@ -1,0 +1,6 @@
+usertrap
+7 SYS_exec
+user mode
+lw	a3,0(zero) a3
+Visit address not in kernerl address space. No. Instruction page fault
+initcode\000\000\000\000\000\000\000 1
