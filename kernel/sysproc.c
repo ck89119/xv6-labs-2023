@@ -75,6 +75,33 @@ int
 sys_pgaccess(void)
 {
   // lab pgtbl: your code here.
+  uint64 base;
+  int len;
+  uint64 abits_addr;
+
+  argaddr(0, &base);
+  argint(1, &len);
+  argaddr(2, &abits_addr);
+
+  if (len > 32)
+    panic("page number too big.");
+
+  unsigned int abits = 0;
+  pagetable_t pagetable = myproc()->pagetable;
+  uint64 erase_access_mask = (uint64)-1 ^ PTE_A;
+
+  for (int i = 0; i < len; i++) {
+    pte_t *pte = walk(pagetable, base + i * PGSIZE, 0);
+    if (pte == 0)
+      panic("page not exist.");
+
+    abits |= (ASSESSED(*pte) << i);
+    *pte &= erase_access_mask;
+  }
+
+  if (copyout(pagetable, abits_addr, (char *)&abits, sizeof(abits)) < 0)
+    panic("sys_pgacess copyout error");
+
   return 0;
 }
 #endif
