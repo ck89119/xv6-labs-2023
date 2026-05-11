@@ -78,7 +78,17 @@ usertrap(void)
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)
+  {
     yield();
+
+    if (p->alarm_ticks != 0 && !p->alarm_active) {
+      if (--p->alarm_ticks_remaining == 0) {
+        p->alarm_active = true;
+        p->alarm_trapframe = *p->trapframe;
+        p->trapframe->epc = p->alarm_handler;
+      }
+    }
+  }
 
   usertrapret();
 }
