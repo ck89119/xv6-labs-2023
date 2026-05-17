@@ -9,6 +9,16 @@
 #include "riscv.h"
 #include "defs.h"
 
+struct {
+  struct spinlock lock;
+  // 数组大小：(PHYSTOP - KERNBASE) / PGSIZE
+  // 也可以直接写死一个足够大的常数，比如 32768
+  int count[PHYSTOP / PGSIZE];
+} pageref;
+
+// 辅助宏：将物理地址转换为数组下标
+#define PA2IDX(pa) (((uint64)pa) >> 12)
+
 void freerange(void *pa_start, void *pa_end);
 
 extern char end[]; // first address after kernel.
@@ -27,6 +37,7 @@ void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&pageref.lock, "pageref");
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -51,6 +62,18 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
+  bool need_free = false;
+  acquire(&pageref.lock);
+  // 只有当引用计数变为0时才真正释放内存
+  if (--pageref.count[PA2IDX(pa)] <= 0) {
+    need_free = true;
+  }
+  release(&pageref.lock);
+
+  if (!need_free) {
+    return; // 还有其他引用，不需要释放
+  }
+
   // Fill with junk to catch dangling refs.
   memset(pa, 1, PGSIZE);
 
@@ -72,11 +95,33 @@ kalloc(void)
 
   acquire(&kmem.lock);
   r = kmem.freelist;
-  if(r)
+  if(r) {
     kmem.freelist = r->next;
+
+    // 增加引用计数
+    uint64 pa = (uint64)r;
+    acquire(&pageref.lock);
+    pageref.count[PA2IDX(pa)] = 1; // 初始引用计数为 1
+    release(&pageref.lock);
+  }
   release(&kmem.lock);
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
+}
+
+void
+kref_incr(uint64 pa) {
+  acquire(&pageref.lock);
+  pageref.count[PA2IDX(pa)] += 1;
+  release(&pageref.lock);
+}
+
+int
+kref_count(uint64 pa) {
+  acquire(&pageref.lock);
+  int count = pageref.count[PA2IDX(pa)];
+  release(&pageref.lock);
+  return count;
 }

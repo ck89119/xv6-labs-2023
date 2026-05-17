@@ -315,7 +315,6 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
@@ -323,12 +322,16 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
     if((*pte & PTE_V) == 0)
       panic("uvmcopy: page not present");
     pa = PTE2PA(*pte);
+    kref_incr(pa);
+
+    // if the parent page is copy-on-write or has write permissions
+    if (*pte & PTE_COW || *pte & PTE_W) {
+      // mark it copy-on-write in both the parent and child.
+      *pte = (*pte & ~PTE_W) | PTE_COW;
+    }
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    if(mappages(new, i, PGSIZE, pa, flags) != 0) {
       goto err;
     }
   }
@@ -359,19 +362,41 @@ int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
   uint64 n, va0, pa0;
-  pte_t *pte;
 
   while(len > 0){
     va0 = PGROUNDDOWN(dstva);
     if(va0 >= MAXVA)
       return -1;
-    pte = walk(pagetable, va0, 0);
-    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 ||
-       (*pte & PTE_W) == 0)
+
+    // pte = walk(pagetable, va0, 0);
+    // if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    //   return -1;
+    //
+    // if ((*pte & PTE_COW) == 0 && (*pte & PTE_W) == 0) {
+    //   return -1;
+    // }
+    //
+    // if (*pte & PTE_COW) {
+    //   char *mem = kalloc();
+    //   if(mem == 0) {
+    //     printf("usertrap: out of memory");
+    //     return -1;
+    //   }
+    //
+    //   pa0 = PTE2PA(*pte);
+    //   memmove(mem, (char*)pa0, PGSIZE);
+    //   kfree((void*)pa0);
+    //
+    //   uint flags = PTE_FLAGS(*pte) & ~PTE_COW; // 去掉 COW 标志
+    //   flags |= PTE_W; // 设置写权限
+    //   *pte = PA2PTE(mem) | flags;
+    // }
+
+    if ((pa0 = uvmcow(pagetable, va0)) == 0) {
       return -1;
-    pa0 = PTE2PA(*pte);
-    n = PGSIZE - (dstva - va0);
-    if(n > len)
+    }
+
+    if ((n = PGSIZE - (dstva - va0)) > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
 
@@ -448,4 +473,58 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   } else {
     return -1;
   }
+}
+
+uint64
+uvmcow(pagetable_t pagetable, uint64 va) {
+  pte_t *pte;
+  if((pte = walk(pagetable, va, 0)) == 0) {
+    printf("cow_handler: page fault walk");
+    return 0;
+  }
+
+  if((*pte & PTE_V) == 0 || (*pte & PTE_U) == 0) {
+    printf("cow_handler: page fault pte not valid");
+    return 0;
+  }
+
+  uint64 pa = PTE2PA(*pte);
+
+  if((*pte & PTE_COW) == 0) {
+    // 不是 COW 页，且没有写权限，说明访问权限有问题
+    if ((*pte & PTE_W) == 0) {
+      printf("cow_handler: page fault pte not copy-on-write");
+      return 0;
+    }
+
+    // 普通有写权限的页，正常访问即可
+    return pa;
+  }
+
+  // 如果当前页的ref等于1，说明没有其他进程共享该页，可以直接修改PTE标志去掉COW
+  if (kref_count(pa) == 1) {
+    *pte = (*pte & ~PTE_COW) | PTE_W; // 去掉 COW 标志，设置写权限
+    return pa;
+  }
+
+  // 处理缺页异常，分配新页并映射
+  char *mem = kalloc();
+  if(mem == 0) {
+    printf("cow_handler: out of memory");
+    return 0;
+  }
+
+  // 将原页内容复制到新页
+  memmove(mem, (char*)pa, PGSIZE);
+
+  // 释放原页
+  kfree((void*)pa);
+
+  // 更新flag, 去掉COW标志，设置写权限
+  uint flags = (PTE_FLAGS(*pte) & ~PTE_COW) | PTE_W;
+
+  // 更新PTE
+  *pte = PA2PTE(mem) | flags; // 更新 PTE 映射到新页
+
+  return (uint64)mem;
 }
