@@ -17,6 +17,7 @@ struct entry *table[NBUCKET];
 int keys[NKEYS];
 int nthread = 1;
 
+pthread_mutex_t locks[NBUCKET];            // declare a lock
 
 double
 now()
@@ -40,6 +41,7 @@ static
 void put(int key, int value)
 {
   int i = key % NBUCKET;
+  pthread_mutex_lock(&locks[i]);       // acquire lock
 
   // is the key already present?
   struct entry *e = 0;
@@ -55,6 +57,8 @@ void put(int key, int value)
     insert(key, value, &table[i], table[i]);
   }
 
+
+  pthread_mutex_unlock(&locks[i]);     // release lock
 }
 
 static struct entry*
@@ -116,6 +120,10 @@ main(int argc, char *argv[])
   assert(NKEYS % nthread == 0);
   for (int i = 0; i < NKEYS; i++) {
     keys[i] = random();
+  }
+
+  for (int i = 0; i < NBUCKET; i++) {
+    pthread_mutex_init(&locks[i], NULL); // initialize the lock
   }
 
   //

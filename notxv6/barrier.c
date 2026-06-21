@@ -30,7 +30,23 @@ barrier()
   // Block until all threads have called barrier() and
   // then increment bstate.round.
   //
-  
+  pthread_mutex_lock(&bstate.barrier_mutex);       // acquire lock
+  // printf("lock\n");
+
+  if (++bstate.nthread == nthread) {
+    // printf("reach nthread\n");
+    bstate.nthread = 0;
+    bstate.round += 1;
+    pthread_cond_broadcast(&bstate.barrier_cond);     // wake up every thread sleeping on cond
+    // printf("broadcast\n");
+  } else {
+    // printf("not reach, nthread = %d\n", bstate.nthread);
+    pthread_cond_wait(&bstate.barrier_cond, &bstate.barrier_mutex);  // go to sleep on cond, releasing lock mutex, acquiring upon wake up
+    // printf("awoken\n");
+  }
+
+  pthread_mutex_unlock(&bstate.barrier_mutex);
+  // printf("unlock\n");
 }
 
 static void *
@@ -41,6 +57,7 @@ thread(void *xa)
   int i;
 
   for (i = 0; i < 20000; i++) {
+    // printf("i = %d\n", i);
     int t = bstate.round;
     assert (i == t);
     barrier();
