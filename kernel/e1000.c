@@ -102,7 +102,26 @@ e1000_transmit(struct mbuf *m)
   // the TX descriptor ring so that the e1000 sends it. Stash
   // a pointer so that it can be freed after sending.
   //
-  
+  acquire(&e1000_lock);
+  uint32 idx = regs[E1000_TDT] % TX_RING_SIZE;
+  struct tx_desc *desc = &tx_ring[idx];
+  if (!(desc->status & E1000_TXD_STAT_DD)) {
+    release(&e1000_lock);
+    return -1;
+  }
+
+  if (tx_mbufs[idx] != 0) {
+    mbuffree(tx_mbufs[idx]);
+  }
+  tx_mbufs[idx] = m;
+  desc->addr = (uint64)m->head;
+  desc->length = m->len;
+  desc->cmd = E1000_TXD_CMD_RS | E1000_TXD_CMD_EOP;
+  desc->status = 0;
+
+  regs[E1000_TDT] = (idx + 1) % TX_RING_SIZE;
+  __sync_synchronize();
+  release(&e1000_lock);
   return 0;
 }
 
@@ -115,6 +134,25 @@ e1000_recv(void)
   // Check for packets that have arrived from the e1000
   // Create and deliver an mbuf for each packet (using net_rx()).
   //
+  uint32 idx = (regs[E1000_RDT] + 1) % RX_RING_SIZE;
+  struct rx_desc *desc = &rx_ring[idx];
+  while (desc->status & E1000_RXD_STAT_DD) {
+    // get mbuf located at idx
+    struct mbuf *mbuf = rx_mbufs[idx];
+    mbufput(mbuf, desc->length);
+
+    // allocate new mbuf for idx
+    rx_mbufs[idx] = mbufalloc(0);
+    rx_ring[idx].addr = (uint64) rx_mbufs[idx]->head;
+    rx_ring[idx].status = 0;
+    regs[E1000_RDT] = idx;
+    
+    __sync_synchronize();
+    net_rx(mbuf);
+
+    idx = (idx + 1) % RX_RING_SIZE;
+    desc = &rx_ring[idx];
+  }
 }
 
 void
