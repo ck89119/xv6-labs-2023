@@ -19,24 +19,42 @@ struct run {
 };
 
 struct {
-  struct spinlock lock;
-  struct run *freelist;
+  struct spinlock locks[NCPU];
+  char lock_names[NCPU][8];
+  struct run *freelists[NCPU];
 } kmem;
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  for (int i = 0; i < NCPU; ++i) {
+    snprintf(kmem.lock_names[i], sizeof(kmem.lock_names[i]), "kmem %d", i);
+    initlock(&kmem.locks[i], kmem.lock_names[i]);
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
 void
 freerange(void *pa_start, void *pa_end)
 {
-  char *p;
-  p = (char*)PGROUNDUP((uint64)pa_start);
-  for(; p + PGSIZE <= (char*)pa_end; p += PGSIZE)
-    kfree(p);
+  uint64 start = PGROUNDUP((uint64)pa_start);
+  uint64 end = PGROUNDDOWN((uint64)pa_end);
+  uint64 pages = (end - start) / PGSIZE;
+  uint64 pages_per_cpu = pages / NCPU;
+  uint64 pages_remained = pages % NCPU;
+
+  char *p = (char*)start;
+  for (int i = 0; i < NCPU; ++i) {
+    for (int j = 0; j < pages_per_cpu; ++j, p += PGSIZE) {
+      kfree(p);
+    }
+
+    // first pages_remained cpu has an extra page
+    if (i < pages_remained) {
+      kfree(p);
+      p += PGSIZE;
+    }
+  }
 }
 
 // Free the page of physical memory pointed at by pa,
@@ -56,10 +74,14 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  pop_off();
+
+  acquire(&kmem.locks[id]);
+  r->next = kmem.freelists[id];
+  kmem.freelists[id] = r;
+  release(&kmem.locks[id]);
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -68,13 +90,21 @@ kfree(void *pa)
 void *
 kalloc(void)
 {
-  struct run *r;
+  struct run *r = nullptr;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off();
+  int id = cpuid();
+  pop_off();
+
+  for (int i = 0; i < NCPU && !r; ++i) {
+    acquire(&kmem.locks[id]);
+    r = kmem.freelists[id];
+    if(r) {
+      kmem.freelists[id] = r->next;
+    }
+    release(&kmem.locks[id]);
+    id = (id + 1) % NCPU;
+  }
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
