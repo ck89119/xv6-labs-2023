@@ -40,8 +40,11 @@ freerange(void *pa_start, void *pa_end)
   uint64 start = PGROUNDUP((uint64)pa_start);
   uint64 end = PGROUNDDOWN((uint64)pa_end);
   uint64 pages = (end - start) / PGSIZE;
+  printf("pages: %d\n", pages);
   uint64 pages_per_cpu = pages / NCPU;
+  printf("pages_per_cpu: %d\n", pages_per_cpu);
   uint64 pages_remained = pages % NCPU;
+  printf("pages_remained: %d\n", pages_remained);
 
   char *p = (char*)start;
   for (int i = 0; i < NCPU; ++i) {
