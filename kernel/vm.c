@@ -4,7 +4,12 @@
 #include "elf.h"
 #include "riscv.h"
 #include "defs.h"
+#include "spinlock.h"
+#include "proc.h"
 #include "fs.h"
+#include "sleeplock.h"
+#include "file.h"
+#include "fcntl.h"
 
 /*
  * the kernel's page table.
@@ -185,9 +190,9 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
     if((pte = walk(pagetable, a, 0)) == 0)
-      panic("uvmunmap: walk");
+      continue;
     if((*pte & PTE_V) == 0)
-      panic("uvmunmap: not mapped");
+      continue;
     if(PTE_FLAGS(*pte) == PTE_V)
       panic("uvmunmap: not a leaf");
     if(do_free){
@@ -319,9 +324,9 @@ uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 
   for(i = 0; i < sz; i += PGSIZE){
     if((pte = walk(old, i, 0)) == 0)
-      panic("uvmcopy: pte should exist");
+      continue;
     if((*pte & PTE_V) == 0)
-      panic("uvmcopy: page not present");
+      continue;
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
     if((mem = kalloc()) == 0)
@@ -448,4 +453,159 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
   } else {
     return -1;
   }
+}
+
+struct vma *
+find_vma(struct proc *p, uint64 va)
+{
+  for (int i = 0; i < NVMA; ++i) {
+    if (p->vmas[i].used && p->vmas[i].va <= va && p->vmas[i].va + p->vmas[i].len > va) {
+      return &p->vmas[i];
+    }
+  }
+  return nullptr;
+}
+
+
+uint64
+mmap(int len, int prot, int flags, struct file *f, int offset)
+{
+  // check permission
+  if (prot & PROT_WRITE && flags == MAP_SHARED && !f->writable)
+  {
+    printf("[Kernel] mmap: prot is invalid.\n");
+    return 0;
+  }
+
+  // find empty vma slot
+  struct proc* p = myproc();
+  for (int i = 0; i < NVMA; ++i)
+  {
+    if (!p->vmas[i].used)
+    {
+      struct vma* vma = &p->vmas[i];
+      vma->used = true;
+      // calc va
+      vma->va = PGROUNDUP(p->sz);
+      // update proc's sz
+      p->sz = vma->va + len;
+      vma->len = len;
+      vma->prot = prot;
+      vma->flags = flags;
+      vma->f = f;
+      // add file ref
+      filedup(f);
+      vma->offset = offset;
+      return vma->va;
+    }
+  }
+
+  return 0;
+}
+
+int
+munmap(uint64 addr, int len) {
+  struct proc *p = myproc();
+  struct vma *vma = find_vma(p, addr);
+  if (vma == nullptr) {
+    printf("[Kernel] munmap: fail to find vma.\n");
+    return -1;
+  }
+
+  if (addr + len > vma->va + vma->len) {
+    panic("[Kernel] munmap: out of current range.\n");
+    return -1;
+  }
+
+  bool align_head = addr == vma->va;
+  bool align_tail = addr + len == vma->va + vma->len;
+
+  if (!align_head && !align_tail) {
+    printf("[Kernel] munmap: not implemented.\n");
+    return -1;
+  }
+
+  // 写回文件
+  struct file* f = vma->f;
+  uint offset = vma->offset + addr - vma->va;
+  if (vma->flags == MAP_SHARED && vma->prot & PROT_WRITE && f->type == FD_INODE) {
+    begin_op();
+    ilock(f->ip);
+    if (writei(f->ip, 1, addr, offset, len) < 0)
+    {
+      printf("[Kernel] munmap: fail to write back file.\n");
+      iunlock(f->ip);
+      end_op();
+      return -1;
+    }
+    iunlock(f->ip);
+    end_op();
+  }
+
+  // 对虚拟内存解除映射并释放
+  for (uint64 va = addr; va < addr + len; va += PGSIZE) {
+    uint64 pa = walkaddr(p->pagetable, va);
+    if (pa != 0) {
+      uvmunmap(p->pagetable, va, 1, 1);
+    }
+  }
+
+  if (align_head && align_tail) {
+    vma->used = false;
+    fileclose(f);
+  } else if (align_head) {
+    vma->va += len;
+    vma->len -= len;
+  } else if (align_tail) {
+    vma->len -= len;
+  }
+  return 0;
+}
+
+int
+map_file(struct proc *p, uint64 va) {
+  struct vma *vma = find_vma(p, va);
+  if (vma == nullptr) {
+    printf("[Kernel] map_file: fail to find vma.\n");
+    return -1;
+  }
+
+  // allocate a new page
+  char *mem = kalloc();
+  if(mem == 0) {
+    printf("[Kernel] map_file: out of memory.\n");
+    return -1;
+  }
+  memset(mem, 0, PGSIZE);
+
+  // read from file
+  struct file *f = vma->f;
+  if (f->type == FD_INODE) {
+    ilock(f->ip);
+    uint offset = vma->offset + (va - vma->va);
+    uint read_size = readi(f->ip, 0, (uint64)mem, offset, PGSIZE);
+    iunlock(f->ip);
+
+    if (read_size == 0) {
+      printf("[Kernel] map_file: fail to read file.\n");
+      return -1;
+    }
+  }
+
+  // construct flags
+  int flags = PTE_U;
+  if(vma->prot & PROT_READ){
+    flags |= PTE_R;
+  }
+  if(vma->prot & PROT_WRITE){
+    flags |= PTE_W;
+  }
+
+  // map page
+  if (mappages(p->pagetable, va, PGSIZE, (uint64)mem, flags) != 0) {
+    printf("[Kernel] map_file: map page failed.\n");
+    return -1;
+  }
+
+  return 0;
 }

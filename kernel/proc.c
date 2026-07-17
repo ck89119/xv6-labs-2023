@@ -308,6 +308,14 @@ fork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  // copy vmas
+  for (i = 0; i < NVMA; ++i) {
+    if (p->vmas[i].used) {
+      np->vmas[i] = p->vmas[i];
+      filedup(np->vmas[i].f);
+    }
+  }
+
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -350,6 +358,13 @@ exit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+  // unmap all vmas
+  for (int i = 0; i < NVMA; ++i) {
+    if (p->vmas[i].used) {
+      munmap(p->vmas[i].va, p->vmas[i].len);
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

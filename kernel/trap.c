@@ -65,6 +65,19 @@ usertrap(void)
     intr_on();
 
     syscall();
+  } else if (r_scause() == 13 || r_scause() == 15) {
+    // page fault
+    uint64 va = r_stval();
+    if (va >= p->sz) {
+      printf("pid %d: usertrap(): page fault at %p\n", p->pid, va);
+      p->killed = 1;
+    } else {
+      if (map_file(p, va) != 0)
+      {
+        printf("pid %d: usertrap(): mmap_handler failed at %p\n", p->pid, va);
+        p->killed = 1;
+      }
+    }
   } else if((which_dev = devintr()) != 0){
     // ok
   } else {

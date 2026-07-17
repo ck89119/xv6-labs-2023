@@ -503,3 +503,35 @@ sys_pipe(void)
   }
   return 0;
 }
+
+void*
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd, offset;
+  struct file *f;
+
+  // get arguments
+  argaddr(0, &addr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  if (argfd(4, &fd, &f) < 0)
+    return (void*)-1;
+  argint(5, &offset);
+
+  uint64 ret;
+  if ((ret = mmap(len, prot, flags, f, offset)) == 0)
+    return (void*)-1;
+  return (void*)ret;
+}
+
+int
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  argaddr(0, &addr);
+  argint(1, &len);
+  return munmap(addr, len);
+}
